@@ -57,6 +57,33 @@ BLOCKED_RE = re.compile(
     re.IGNORECASE,
 )
 
+# Signs that yt-dlp itself is too old for YouTube's current player. YouTube changes
+# its player every few weeks, and an outdated yt-dlp shows up as a 403 partway through
+# the stream or a failed "n challenge" -- not as anything cookies or a VPN can fix.
+STALE_YTDLP_RE = re.compile(
+    r"yt-dlp version .{0,30}is older than"
+    r"|n challenge solving failed"
+    r"|error solving n challenge"
+    r"|the page needs to be reloaded",
+    re.IGNORECASE,
+)
+YOUTUBE_HOSTS = ("youtube.com", "youtu.be", "youtube-nocookie.com")
+
+
+def is_youtube_url(url: str) -> bool:
+    host = (urlparse(url.strip()).hostname or "").lower()
+    return any(host == h or host.endswith("." + h) for h in YOUTUBE_HOSTS)
+
+
+def ytdlp_update_command() -> str:
+    found = shutil.which("yt-dlp")
+    path = os.path.realpath(found) if found else ""
+    if "/Cellar/" in path or "/homebrew/" in path:
+        return "brew upgrade yt-dlp"
+    if "site-packages" in path or "/Python/" in path or "/python" in path:
+        return 'python3 -m pip install -U "yt-dlp[default]"'
+    return "yt-dlp -U"
+
 
 def utc_now_iso() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
@@ -441,7 +468,7 @@ class DownloadManager:
                 raise RuntimeError("Task is not running.")
             return task.to_json()
 
-    def _run_attempt(self, task_id: str, label: str, cmd: list[str]) -> tuple[int, bool, bool]:
+    def _run_attempt(self, task_id: str, label: str, cmd: list[str]) -> tuple[int, bool, bool, bool]:
         cmd_text = " ".join(shlex.quote(part) for part in cmd)
         self.log(f"\n[{label}] {cmd_text}\n")
 
@@ -461,6 +488,7 @@ class DownloadManager:
 
         needs_cookies = False
         blocked = False
+        stale = False
         assert proc.stdout is not None
         last_progress_line: str | None = None
         for line in proc.stdout:
@@ -469,6 +497,8 @@ class DownloadManager:
                 needs_cookies = True
             if BLOCKED_RE.search(clean):
                 blocked = True
+            if STALE_YTDLP_RE.search(clean):
+                stale = True
             if clean.startswith("[download]"):
                 if clean == last_progress_line:
                     continue
@@ -485,7 +515,7 @@ class DownloadManager:
                 last_progress_line = None
             self.log(f"[{label}] {clean}\n")
 
-        return proc.wait(), needs_cookies, blocked
+        return proc.wait(), needs_cookies, blocked, stale
 
     def _run_one(self, task_id: str, output_dir: Path, output_format: str) -> None:
         final_status = "Failed"
@@ -543,16 +573,24 @@ class DownloadManager:
         try:
             if final_audio is not None and final_audio.exists():
                 self.log(f"[{label}] {final_audio.name} is already in the output folder; not downloading it again.\n")
-                code, needs_cookies, blocked = 0, False, False
+                code, needs_cookies, blocked, stale = 0, False, False, False
             else:
-                code, needs_cookies, blocked = self._run_attempt(task_id, label, cmd)
+                code, needs_cookies, blocked, stale = self._run_attempt(task_id, label, cmd)
+
+            # On YouTube a bare 403 is not a CDN wall: it is YouTube rejecting requests
+            # from a yt-dlp that no longer matches its player. Cookies do not help (with
+            # an old yt-dlp they make it worse) and the VPN/bookmarklet advice below is
+            # for other sites, so skip the escalation and say what actually fixes it.
+            # A sign-in prompt still gets the cookie retry: that is what fixes it.
+            youtube = is_youtube_url(url)
+            youtube_stale = youtube and code != 0 and (blocked or stale) and not needs_cookies
 
             # A bare 403 carries no "use --cookies" hint, so the escalation below has
             # to be triggered on the status code. But it is a long shot -- it only pays
             # off if the browser holds a clearance cookie from a challenge already
             # passed on this same IP -- and reading a cookie jar costs a keychain
             # prompt. So try exactly one browser, not every browser on the machine.
-            cookies_are_a_long_shot = code != 0 and blocked and not needs_cookies
+            cookies_are_a_long_shot = code != 0 and blocked and not needs_cookies and not youtube
             if cookies_are_a_long_shot:
                 self.log(
                     f"[{label}] The site's CDN refused the request (403) before reading the link. "
@@ -587,14 +625,16 @@ class DownloadManager:
                         f"Retrying with cookies from {browser.capitalize()}{keychain_hint}.\n"
                     )
                     attempted.append(browser)
-                    code, needs_cookies, blocked = self._run_attempt(
+                    code, needs_cookies, blocked, retry_stale = self._run_attempt(
                         task_id, label, cmd + ["--cookies-from-browser", browser]
                     )
+                    stale = stale or retry_stale
                     if code == 0 or not needs_cookies or cookies_are_a_long_shot:
                         break
+                youtube_stale = youtube and code != 0 and (blocked or stale)
                 if code != 0 and needs_cookies and attempted:
                     tried = ", ".join(browser.capitalize() for browser in attempted)
-                    if blocked:
+                    if blocked and not youtube:
                         self.log(
                             f"[{label}] Still refused by the CDN after trying cookies from: {tried}. "
                             "A clearance cookie is tied to the IP that earned it, so it only helps if "
@@ -610,6 +650,14 @@ class DownloadManager:
 
             with self.lock:
                 was_cancelled = task_id in self.cancel_requested
+            if youtube_stale and not was_cancelled:
+                self.log(
+                    f"[{label}] YouTube refused the download. On YouTube that almost always means "
+                    "yt-dlp is out of date: YouTube changes its player every few weeks and an older "
+                    "yt-dlp gets cut off (HTTP 403) or fails the \"n challenge\". Cookies, a VPN or "
+                    f"the bookmarklet will not fix it. Update with:  {ytdlp_update_command()}  "
+                    "then start this task again; it resumes from the partial file.\n"
+                )
             final_status = "Cancelled" if was_cancelled else ("Completed" if code == 0 else "Failed")
             if final_status == "Completed" and final_audio is not None:
                 self._publish_staged_audio(label, work_dir, final_audio)
