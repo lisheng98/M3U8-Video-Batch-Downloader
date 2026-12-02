@@ -77,6 +77,16 @@ Some YouTube links fail with `Sign in to confirm you're not a bot` (or are age-g
 - On macOS, reading Chrome/Brave/Edge cookies can trigger a one-time keychain prompt — click "Allow".
 - Reading Safari cookies may require granting your terminal Full Disk Access.
 
+### YouTube 403 / "n challenge" / "The page needs to be reloaded"
+
+These mean yt-dlp is out of date, not that you are blocked. YouTube changes its player every few weeks, and an old yt-dlp gets cut off partway through (`HTTP Error 403`) or fails to solve the player's JS challenge. The web UI recognises this on YouTube links, skips the cookie retry, and prints the update command for your install, e.g.:
+
+```bash
+brew upgrade yt-dlp
+```
+
+Then start the task again; it resumes from the partial file.
+
 ## Privacy and safety notes
 
 - The web server binds to `127.0.0.1` by default (local machine only).
